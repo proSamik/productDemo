@@ -336,7 +336,7 @@ func (a *App) promptForSaveDirectory(onSelected func()) {
 
 // showExportDialog displays a dialog to export the recording as video
 func (a *App) showExportDialog() {
-	if a.recorder == nil || len(a.recorder.ZoomPoints) == 0 {
+	if a.recorder == nil || len(a.recorder.Frames) == 0 {
 		dialog.ShowInformation("No Recording", "There is no recording to export.", a.window)
 		return
 	}

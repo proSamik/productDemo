@@ -2,13 +2,16 @@ package ui
 
 import (
 	"fmt"
-	"strconv"
+	"image"
+	"image/color"
+	"image/draw"
 	"time"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
+	"fyne.io/fyne/v2/layout"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 	"github.com/prosamik/productDemo/pkg/screen"
@@ -16,30 +19,38 @@ import (
 
 // Editor represents the recording editor window
 type Editor struct {
-	parent         *App
-	recorder       *screen.Recorder
-	window         fyne.Window
-	canvas         *canvas.Image
-	slider         *widget.Slider
-	playBtn        *widget.Button
-	speedSelect    *widget.Select
-	isPlaying      bool
-	currentFrame   int
-	frameLabel     *widget.Label
-	zoomPoints     []screen.ZoomPoint
-	zoomPointsList *widget.List
-	playbackSpeed  float64
+	parent          *App
+	recorder        *screen.Recorder
+	window          fyne.Window
+	canvas          *canvas.Image
+	slider          *widget.Slider
+	playBtn         *widget.Button
+	speedSelect     *widget.Select
+	isPlaying       bool
+	currentFrame    int
+	frameLabel      *widget.Label
+	zoomPoints      []screen.ZoomPoint
+	zoomPointsList  *widget.List
+	playbackSpeed   float64
+	showCrosshair   bool
+	crosshairColor  color.RGBA
+	crosshairLength int
+	crosshairWidth  int
 }
 
 // NewEditor creates a new editor window
 func NewEditor(parent *App, recorder *screen.Recorder) *Editor {
 	e := &Editor{
-		parent:        parent,
-		recorder:      recorder,
-		isPlaying:     false,
-		currentFrame:  0,
-		zoomPoints:    recorder.GetZoomPoints(),
-		playbackSpeed: 1.0,
+		parent:          parent,
+		recorder:        recorder,
+		isPlaying:       false,
+		currentFrame:    0,
+		zoomPoints:      recorder.GetZoomPoints(),
+		playbackSpeed:   1.0,
+		showCrosshair:   true,
+		crosshairColor:  color.RGBA{0, 120, 255, 255}, // Blue by default
+		crosshairLength: 20,
+		crosshairWidth:  2,
 	}
 
 	e.createWindow()
@@ -54,14 +65,14 @@ func (e *Editor) Show() {
 
 // createWindow creates the editor window
 func (e *Editor) createWindow() {
-	// Create window
-	e.window = e.parent.fyneApp.NewWindow("Video Editor")
+	// Create window with dark theme look
+	e.window = e.parent.fyneApp.NewWindow("ScreenVivid")
 	e.window.Resize(fyne.NewSize(1200, 800))
 
-	// Create canvas for video preview
+	// Create canvas for video preview (centered at top)
 	e.canvas = canvas.NewImageFromImage(nil)
 	e.canvas.FillMode = canvas.ImageFillContain
-	e.canvas.SetMinSize(fyne.NewSize(800, 600))
+	e.canvas.SetMinSize(fyne.NewSize(800, 500))
 
 	// Force initial frame display
 	if e.recorder.GetFrameCount() > 0 {
@@ -71,7 +82,7 @@ func (e *Editor) createWindow() {
 		}
 	}
 
-	// Create slider for timeline
+	// Create timeline slider
 	frameCount := e.recorder.GetFrameCount()
 	e.slider = widget.NewSlider(0, float64(frameCount-1))
 	e.slider.Step = 1
@@ -81,11 +92,97 @@ func (e *Editor) createWindow() {
 		e.updateFrameLabel()
 	}
 
-	// Create frame label
-	e.frameLabel = widget.NewLabel("Time: 0:00 / 0:00")
+	// Create timestamp labels for timeline
+	e.frameLabel = widget.NewLabel("00:00 / 00:00")
+	timelineLabels := container.NewHBox(
+		widget.NewLabel("0"),
+		layout.NewSpacer(),
+		e.frameLabel,
+		layout.NewSpacer(),
+		widget.NewLabel(fmt.Sprintf("%d", frameCount)),
+	)
 	e.updateFrameLabel()
 
-	// Create playback control buttons
+	// Timeline zoom buttons - add them directly to the timeline panel
+	zoomInBtn := widget.NewButtonWithIcon("Add Zoom In Here", theme.ZoomInIcon(), func() {
+		// Get the mouse position at the current frame
+		mouseX, mouseY := e.recorder.GetMousePositionForFrame(e.currentFrame)
+		// Add zoom-in point at current time with cursor position
+		e.addZoomPoint(mouseX, mouseY, 2.0, screen.ZoomIn)
+	})
+
+	zoomOutBtn := widget.NewButtonWithIcon("Add Zoom Out Here", theme.ZoomOutIcon(), func() {
+		// Get the mouse position at the current frame
+		mouseX, mouseY := e.recorder.GetMousePositionForFrame(e.currentFrame)
+		// Add zoom-out point at current time
+		e.addZoomPoint(mouseX, mouseY, 1.0, screen.ZoomOut)
+	})
+
+	// Create timeline zoom controls in a container
+	timelineZoomControls := container.NewHBox(
+		zoomInBtn,
+		zoomOutBtn,
+	)
+
+	// Create zoom controls in a sidebar panel (now more minimal)
+	zoomControlPanel := e.createZoomControlPanel()
+
+	// Create playback controls
+	playbackControls := e.createPlaybackControls()
+
+	// Create main timeline panel with zoom controls
+	timelinePanel := container.NewVBox(
+		container.NewPadded(e.slider),
+		timelineLabels,
+		timelineZoomControls,
+	)
+
+	// Create clickable overlay to get cursor position for zoom
+	canvasTapArea := widget.NewButton("", nil)
+	canvasTapArea.Importance = widget.LowImportance
+	canvasTapArea.Hidden = true // Make it invisible but clickable
+
+	// Set tap handler for canvas area to track exact cursor position for zoom points
+	canvasTapArea.OnTapped = func() {
+		// Get the mouse position at the current frame
+		mouseX, mouseY := e.recorder.GetMousePositionForFrame(e.currentFrame)
+		e.showAddZoomDialog(mouseX, mouseY)
+	}
+
+	// Create main preview area with canvas
+	previewArea := container.NewStack(
+		e.canvas,
+		canvasTapArea,
+	)
+
+	// Arrange UI with preview at top, controls at bottom, zoom options on top-left
+	mainContent := container.NewBorder(
+		// Top: Video preview
+		container.NewPadded(previewArea),
+		// Bottom: Timeline and controls
+		container.NewVBox(
+			widget.NewSeparator(),
+			playbackControls,
+			timelinePanel,
+		),
+		// Right: Nothing (removed sidebar to maximize video space)
+		nil,
+		// Left: Compact zoom controls now in collapsible panel
+		container.NewPadded(zoomControlPanel),
+		// Center: Nothing (filled by Border layout)
+		nil,
+	)
+
+	// Set window content
+	e.window.SetContent(mainContent)
+
+	// Update canvas to show initial frame
+	e.updateCanvas()
+}
+
+// createPlaybackControls creates the video playback control buttons
+func (e *Editor) createPlaybackControls() fyne.CanvasObject {
+	// Play/pause button
 	e.playBtn = widget.NewButtonWithIcon("", theme.MediaPlayIcon(), func() {
 		if e.isPlaying {
 			e.isPlaying = false
@@ -133,45 +230,83 @@ func (e *Editor) createWindow() {
 	})
 	e.speedSelect.SetSelected("1.0x")
 
-	// Create export button
-	exportBtn := widget.NewButton("Export Video", func() {
-		e.parent.showExportDialog()
-	})
-
-	// Create playback controls
-	playbackControls := container.NewHBox(
+	// Arrange controls in a horizontal layout
+	return container.NewHBox(
 		prevFrameBtn,
 		e.playBtn,
 		nextFrameBtn,
 		widget.NewLabel("Speed:"),
 		e.speedSelect,
+		layout.NewSpacer(),
+		widget.NewButtonWithIcon("Export", theme.DocumentSaveIcon(), func() {
+			e.parent.showExportDialog()
+		}),
 	)
+}
 
-	// Create timeline bar
-	timelineBar := container.NewBorder(
-		nil, nil,
-		e.frameLabel,
-		exportBtn,
-		e.slider,
-	)
+// createZoomControlPanel creates the zoom control sidebar (now more compact)
+func (e *Editor) createZoomControlPanel() fyne.CanvasObject {
+	// Zoom controls header
+	header := widget.NewLabelWithStyle("Crosshair Options", fyne.TextAlignCenter, fyne.TextStyle{Bold: true})
 
-	// Create zoom point management section
-	zoomHeader := widget.NewLabelWithStyle("Zoom Effects", fyne.TextAlignCenter, fyne.TextStyle{Bold: true})
+	// Show/hide crosshair
+	crosshairCheck := widget.NewCheck("Show Crosshair", func(checked bool) {
+		e.showCrosshair = checked
+		e.updateCanvas() // Refresh the canvas to show/hide crosshair
+	})
+	crosshairCheck.Checked = e.showCrosshair
 
-	// Create list of zoom points
+	// Crosshair color options in a more compact layout
+	colorLabel := widget.NewLabel("Color:")
+	colorOptions := []string{"Blue", "Red", "Green", "Yellow", "White"}
+	colorSelect := widget.NewSelect(colorOptions, func(selected string) {
+		switch selected {
+		case "Blue":
+			e.crosshairColor = color.RGBA{0, 120, 255, 255}
+		case "Red":
+			e.crosshairColor = color.RGBA{255, 0, 0, 255}
+		case "Green":
+			e.crosshairColor = color.RGBA{0, 200, 0, 255}
+		case "Yellow":
+			e.crosshairColor = color.RGBA{255, 255, 0, 255}
+		case "White":
+			e.crosshairColor = color.RGBA{255, 255, 255, 255}
+		}
+		e.updateCanvas() // Refresh with new color
+	})
+	colorSelect.SetSelected("Blue")
+
+	// Crosshair size adjustment
+	sizeLabel := widget.NewLabel("Size:")
+	sizeSlider := widget.NewSlider(10, 50)
+	sizeSlider.Step = 5
+	sizeSlider.Value = float64(e.crosshairLength)
+	sizeSlider.OnChanged = func(value float64) {
+		e.crosshairLength = int(value)
+		e.updateCanvas() // Refresh with new size
+	}
+
+	// Thickness adjustment
+	thicknessLabel := widget.NewLabel("Thickness:")
+	thicknessSlider := widget.NewSlider(1, 5)
+	thicknessSlider.Step = 1
+	thicknessSlider.Value = float64(e.crosshairWidth)
+	thicknessSlider.OnChanged = func(value float64) {
+		e.crosshairWidth = int(value)
+		e.updateCanvas() // Refresh with new thickness
+	}
+
+	// Zoom points list
 	e.zoomPointsList = widget.NewList(
 		func() int {
 			return len(e.zoomPoints)
 		},
 		func() fyne.CanvasObject {
 			return container.NewHBox(
-				widget.NewLabel("Type:"),
-				widget.NewLabel("-----"),
-				widget.NewLabel("At:"),
+				widget.NewIcon(theme.ZoomInIcon()),
 				widget.NewLabel("00:00"),
-				widget.NewCheck("Enabled", nil),
-				widget.NewButton("Go", nil),
-				widget.NewButton("Edit", nil),
+				widget.NewCheck("", nil),
+				widget.NewButtonWithIcon("", theme.NavigateNextIcon(), nil),
 			)
 		},
 		func(id widget.ListItemID, item fyne.CanvasObject) {
@@ -182,23 +317,23 @@ func (e *Editor) createWindow() {
 			box := item.(*fyne.Container)
 			point := e.zoomPoints[id]
 
-			// Set zoom type
-			typeLabel := box.Objects[1].(*widget.Label)
+			// Set zoom type icon
+			typeIcon := box.Objects[0].(*widget.Icon)
 			if point.ZoomType == screen.ZoomIn {
-				typeLabel.SetText("ZOOM IN")
+				typeIcon.SetResource(theme.ZoomInIcon())
 			} else {
-				typeLabel.SetText("ZOOM OUT")
+				typeIcon.SetResource(theme.ZoomOutIcon())
 			}
 
-			// Set time code
-			timeLabel := box.Objects[3].(*widget.Label)
+			// Set timestamp
+			timeLabel := box.Objects[1].(*widget.Label)
 			seconds := float64(point.Frame) / 30.0 // assuming 30fps
 			minutes := int(seconds) / 60
 			remainingSeconds := int(seconds) % 60
 			timeLabel.SetText(fmt.Sprintf("%d:%02d", minutes, remainingSeconds))
 
-			// Set zoom checkbox
-			check := box.Objects[4].(*widget.Check)
+			// Set enabled checkbox
+			check := box.Objects[2].(*widget.Check)
 			check.Checked = point.ShouldZoom
 			check.OnChanged = func(checked bool) {
 				e.zoomPoints[id].ShouldZoom = checked
@@ -207,129 +342,112 @@ func (e *Editor) createWindow() {
 			}
 
 			// Set jump to frame button
-			jumpBtn := box.Objects[5].(*widget.Button)
+			jumpBtn := box.Objects[3].(*widget.Button)
 			jumpBtn.OnTapped = func() {
 				e.currentFrame = point.Frame
 				e.slider.Value = float64(point.Frame)
 				e.updateCanvas()
 				e.updateFrameLabel()
 			}
-
-			// Set edit button
-			editBtn := box.Objects[6].(*widget.Button)
-			editBtn.OnTapped = func() {
-				e.showZoomEditDialog(id)
-			}
 		},
 	)
 
-	// Create zoom point action buttons
-	addZoomInBtn := widget.NewButton("Add Zoom IN at Current Position", func() {
-		// Check if this frame already has a zoom point
-		for _, zp := range e.zoomPoints {
-			if zp.Frame == e.currentFrame {
-				dialog.ShowInformation("Already Exists",
-					"This frame already has a zoom point. Edit the existing one instead.",
-					e.window)
-				return
-			}
-		}
-
-		// Add new zoom point
-		newPoint := screen.ZoomPoint{
-			X:            e.recorder.Bounds.Dx() / 2,
-			Y:            e.recorder.Bounds.Dy() / 2,
-			Frame:        e.currentFrame,
-			ShouldZoom:   true,
-			ZoomDuration: 30, // 1 second transition at 30fps
-			ZoomFactor:   2.0,
-			ZoomType:     screen.ZoomIn,
-		}
-
-		// Add to recorder
-		e.recorder.ZoomPoints = append(e.recorder.ZoomPoints, newPoint)
-		e.zoomPoints = e.recorder.GetZoomPoints()
-		sortZoomPoints(e.zoomPoints) // Sort by frame number
-		e.zoomPointsList.Refresh()
-		e.updateCanvas()
-	})
-
-	addZoomOutBtn := widget.NewButton("Add Zoom OUT at Current Position", func() {
-		// Check if this frame already has a zoom point
-		for _, zp := range e.zoomPoints {
-			if zp.Frame == e.currentFrame {
-				dialog.ShowInformation("Already Exists",
-					"This frame already has a zoom point. Edit the existing one instead.",
-					e.window)
-				return
-			}
-		}
-
-		// Add new zoom point
-		newPoint := screen.ZoomPoint{
-			X:            e.recorder.Bounds.Dx() / 2,
-			Y:            e.recorder.Bounds.Dy() / 2,
-			Frame:        e.currentFrame,
-			ShouldZoom:   true,
-			ZoomDuration: 30, // 1 second transition at 30fps
-			ZoomFactor:   1.0,
-			ZoomType:     screen.ZoomOut,
-		}
-
-		// Add to recorder
-		e.recorder.ZoomPoints = append(e.recorder.ZoomPoints, newPoint)
-		e.zoomPoints = e.recorder.GetZoomPoints()
-		sortZoomPoints(e.zoomPoints) // Sort by frame number
-		e.zoomPointsList.Refresh()
-		e.updateCanvas()
-	})
-
-	// Add help text
-	helpText := widget.NewLabel("Add zoom points to create dynamic camera movements in your video.\nZoom IN creates a close-up effect, while Zoom OUT returns to normal view.")
-	helpText.Wrapping = fyne.TextWrapWord
-
-	// Create zoom management area
-	zoomControls := container.NewVBox(
-		addZoomInBtn,
-		addZoomOutBtn,
-	)
-
-	zoomManagement := container.NewBorder(
-		container.NewVBox(
-			zoomHeader,
-			helpText,
-			widget.NewSeparator(),
-			zoomControls,
-		),
-		nil,
-		nil,
-		nil,
-		e.zoomPointsList,
-	)
-
-	// Create video preview section with controls
-	videoPreview := container.NewVBox(
-		container.NewPadded(e.canvas),
+	// Put all zoom controls in a collapsible panel for better space usage
+	return container.NewVBox(
+		header,
 		widget.NewSeparator(),
-		playbackControls,
-		timelineBar,
+		crosshairCheck,
+		container.NewHBox(colorLabel, colorSelect),
+		container.NewHBox(sizeLabel, sizeSlider),
+		container.NewHBox(thicknessLabel, thicknessSlider),
+		widget.NewSeparator(),
+		widget.NewLabelWithStyle("Zoom Points", fyne.TextAlignCenter, fyne.TextStyle{Bold: true}),
+		container.NewVScroll(e.zoomPointsList),
 	)
+}
 
-	// Create a split container
-	split := container.NewHSplit(
-		videoPreview,
-		zoomManagement,
-	)
-	split.Offset = 0.7 // 70% for the preview, 30% for zoom management
+// showAddZoomDialog displays a dialog to add a zoom point at the specific coordinates
+func (e *Editor) showAddZoomDialog(x, y int) {
+	// Check if this frame already has a zoom point
+	for _, zp := range e.zoomPoints {
+		if zp.Frame == e.currentFrame {
+			dialog.ShowInformation("Already Exists",
+				"This frame already has a zoom point. Please choose another frame.",
+				e.window)
+			return
+		}
+	}
 
-	// Set the window content
-	e.window.SetContent(split)
+	// Create radio buttons for zoom type
+	zoomTypeRadio := widget.NewRadioGroup([]string{"Zoom In", "Zoom Out"}, nil)
+	zoomTypeRadio.SetSelected("Zoom In")
 
-	// Update canvas to show initial frame
+	// Create zoom factor slider
+	zoomFactorSlider := widget.NewSlider(1.0, 4.0)
+	zoomFactorSlider.Step = 0.1
+	zoomFactorSlider.Value = 2.0
+	zoomFactorLabel := widget.NewLabel("2.0x")
+	zoomFactorSlider.OnChanged = func(value float64) {
+		zoomFactorLabel.SetText(fmt.Sprintf("%.1fx", value))
+	}
+
+	// Display coordinates
+	coordsLabel := widget.NewLabel(fmt.Sprintf("Position: X=%d, Y=%d (cursor position)", x, y))
+
+	// Create form
+	formItems := []*widget.FormItem{
+		widget.NewFormItem("Target", coordsLabel),
+		widget.NewFormItem("Type", zoomTypeRadio),
+		widget.NewFormItem("Zoom Factor", container.NewBorder(nil, nil, nil, zoomFactorLabel, zoomFactorSlider)),
+	}
+
+	form := widget.NewForm(formItems...)
+
+	// Create dialog
+	addDialog := dialog.NewCustom("Add Zoom Point", "Cancel", form, e.window)
+	addDialog.SetButtons([]fyne.CanvasObject{
+		widget.NewButton("Cancel", func() {
+			addDialog.Hide()
+		}),
+		widget.NewButton("Add", func() {
+			// Determine zoom type
+			zoomType := screen.ZoomIn
+			if zoomTypeRadio.Selected == "Zoom Out" {
+				zoomType = screen.ZoomOut
+			}
+
+			// Add zoom point
+			e.addZoomPoint(x, y, zoomFactorSlider.Value, zoomType)
+
+			addDialog.Hide()
+		}),
+	})
+
+	addDialog.Show()
+}
+
+// addZoomPoint adds a new zoom point at the specified position
+func (e *Editor) addZoomPoint(x, y int, zoomFactor float64, zoomType screen.ZoomType) {
+	// Create new zoom point
+	newPoint := screen.ZoomPoint{
+		X:            x,
+		Y:            y,
+		Frame:        e.currentFrame,
+		ShouldZoom:   true,
+		ZoomDuration: 30, // 1 second at 30fps
+		ZoomFactor:   zoomFactor,
+		ZoomType:     zoomType,
+	}
+
+	// Add to recorder
+	e.recorder.ZoomPoints = append(e.recorder.ZoomPoints, newPoint)
+	e.zoomPoints = e.recorder.GetZoomPoints()
+	sortZoomPoints(e.zoomPoints) // Sort by frame number
+	e.zoomPointsList.Refresh()
 	e.updateCanvas()
 }
 
-// updateCanvas updates the canvas with the current frame
+// updateCanvas updates the canvas with the current frame and zoom effects
 func (e *Editor) updateCanvas() {
 	if e.currentFrame < 0 || e.currentFrame >= e.recorder.GetFrameCount() {
 		return
@@ -341,75 +459,68 @@ func (e *Editor) updateCanvas() {
 		return
 	}
 
-	// Calculate active zoom factor for current frame using easing
+	// By default we're zoomed out (normal view)
 	zoomFactor := 1.0
 	zoomCenterX := e.recorder.Bounds.Dx() / 2
 	zoomCenterY := e.recorder.Bounds.Dy() / 2
+	activeZoomPoint := false
 
-	// First find the relevant zoom points (before current frame)
+	// Find the last zoom-in point before current frame and next zoom-out point
 	var activeZoomIn *screen.ZoomPoint = nil
-	var activeZoomOut *screen.ZoomPoint = nil
-	var nextZoomPoint *screen.ZoomPoint = nil
+	var nextZoomOut *screen.ZoomPoint = nil
 
-	// Find active zoom in and zoom out points
 	for i := range e.zoomPoints {
 		zp := e.zoomPoints[i]
 		if !zp.ShouldZoom {
 			continue
 		}
 
-		// Find active zoom points (before current frame)
 		if zp.Frame <= e.currentFrame {
 			if zp.ZoomType == screen.ZoomIn {
-				// If we found a newer zoom in point, use it
+				// Keep track of the most recent zoom-in
 				if activeZoomIn == nil || zp.Frame > activeZoomIn.Frame {
 					activeZoomIn = &e.zoomPoints[i]
 				}
 			} else if zp.ZoomType == screen.ZoomOut {
-				// If we found a newer zoom out point, use it
-				if activeZoomOut == nil || zp.Frame > activeZoomOut.Frame {
-					activeZoomOut = &e.zoomPoints[i]
+				// If we find a zoom-out after our active zoom-in, deactivate the zoom-in
+				if activeZoomIn != nil && zp.Frame > activeZoomIn.Frame {
+					activeZoomIn = nil
 				}
 			}
-		} else {
-			// This is a future zoom point
-			if nextZoomPoint == nil || zp.Frame < nextZoomPoint.Frame {
-				nextZoomPoint = &e.zoomPoints[i]
+		} else if zp.ZoomType == screen.ZoomOut {
+			// Track the next zoom-out point
+			if nextZoomOut == nil || zp.Frame < nextZoomOut.Frame {
+				nextZoomOut = &e.zoomPoints[i]
 			}
 		}
 	}
 
-	// Apply zoom based on active zoom points and transitions
+	// Apply zoom based on active zoom-in point
 	var processedImg = frame
 
-	// Determine final zoom state
-	if activeZoomIn != nil && (activeZoomOut == nil || activeZoomIn.Frame > activeZoomOut.Frame) {
-		// We're in a zoomed state - either static or transitioning
-
+	if activeZoomIn != nil {
+		activeZoomPoint = true
 		zoomCenterX = activeZoomIn.X
 		zoomCenterY = activeZoomIn.Y
 
-		// Check if we're in transition period
+		// Calculate zoom factor based on transition state
 		framesSinceZoomIn := e.currentFrame - activeZoomIn.Frame
 
 		if framesSinceZoomIn < activeZoomIn.ZoomDuration {
-			// We're still in the zoom-in transition - apply easing
+			// Transitioning into zoom
 			progress := float64(framesSinceZoomIn) / float64(activeZoomIn.ZoomDuration)
 			easedProgress := screen.EaseInOutQuad(progress)
 			zoomFactor = 1.0 + (activeZoomIn.ZoomFactor-1.0)*easedProgress
 		} else {
-			// We're at full zoom
+			// Hold the zoom at full factor
 			zoomFactor = activeZoomIn.ZoomFactor
 
-			// Check if we're approaching next zoom point and need to transition
-			if nextZoomPoint != nil && nextZoomPoint.ZoomType == screen.ZoomOut {
-				// Calculate distance to next zoom out point
-				framesUntilZoomOut := nextZoomPoint.Frame - e.currentFrame
-
-				// If we're within the transition period to the next zoom out
-				if framesUntilZoomOut < nextZoomPoint.ZoomDuration {
-					// Apply reversed transition
-					progress := 1.0 - (float64(framesUntilZoomOut) / float64(nextZoomPoint.ZoomDuration))
+			// If approaching a zoom-out point, transition out
+			if nextZoomOut != nil {
+				framesUntilZoomOut := nextZoomOut.Frame - e.currentFrame
+				if framesUntilZoomOut < nextZoomOut.ZoomDuration {
+					// Transition out
+					progress := 1.0 - (float64(framesUntilZoomOut) / float64(nextZoomOut.ZoomDuration))
 					easedProgress := screen.EaseInOutQuad(progress)
 					zoomFactor = activeZoomIn.ZoomFactor - (activeZoomIn.ZoomFactor-1.0)*easedProgress
 				}
@@ -420,6 +531,39 @@ func (e *Editor) updateCanvas() {
 	// Apply the calculated zoom
 	if zoomFactor > 1.01 {
 		processedImg = e.recorder.ApplyStaticZoom(frame, zoomCenterX, zoomCenterY, zoomFactor)
+
+		// Draw crosshair at zoom center if enabled and we have an active zoom
+		if activeZoomPoint && e.showCrosshair {
+			// Create a temporary image to draw on
+			bounds := processedImg.Bounds()
+			rgba := image.NewRGBA(bounds)
+			draw.Draw(rgba, bounds, processedImg, bounds.Min, draw.Src)
+
+			// Draw crosshair lines with user-selected properties
+			lineWidth := e.crosshairWidth
+			lineLength := e.crosshairLength
+
+			// Horizontal line
+			for y := zoomCenterY - lineWidth/2; y < zoomCenterY+lineWidth/2; y++ {
+				for x := zoomCenterX - lineLength; x < zoomCenterX+lineLength; x++ {
+					if x >= 0 && x < bounds.Max.X && y >= 0 && y < bounds.Max.Y {
+						rgba.Set(x, y, e.crosshairColor)
+					}
+				}
+			}
+
+			// Vertical line
+			for x := zoomCenterX - lineWidth/2; x < zoomCenterX+lineWidth/2; x++ {
+				for y := zoomCenterY - lineLength; y < zoomCenterY+lineLength; y++ {
+					if x >= 0 && x < bounds.Max.X && y >= 0 && y < bounds.Max.Y {
+						rgba.Set(x, y, e.crosshairColor)
+					}
+				}
+			}
+
+			// Use the new image with crosshair
+			processedImg = rgba
+		}
 	}
 
 	// Update canvas with the processed image
@@ -431,7 +575,7 @@ func (e *Editor) updateCanvas() {
 func (e *Editor) updateFrameLabel() {
 	frameCount := e.recorder.GetFrameCount()
 	if frameCount == 0 {
-		e.frameLabel.SetText("Time: 0:00 / 0:00")
+		e.frameLabel.SetText("00:00 / 00:00")
 		return
 	}
 
@@ -445,10 +589,9 @@ func (e *Editor) updateFrameLabel() {
 	totalMinutes := int(totalSeconds) / 60
 	totalRemainingSeconds := int(totalSeconds) % 60
 
-	e.frameLabel.SetText(fmt.Sprintf("Time: %d:%02d / %d:%02d (Frame: %d)",
+	e.frameLabel.SetText(fmt.Sprintf("%d:%02d / %d:%02d",
 		currMinutes, currRemainingSeconds,
-		totalMinutes, totalRemainingSeconds,
-		e.currentFrame))
+		totalMinutes, totalRemainingSeconds))
 }
 
 // playback plays back the recording
@@ -478,8 +621,9 @@ func (e *Editor) playback() {
 			// Move to next frame
 			e.currentFrame = nextFrame
 
-			// Update UI
-			e.slider.Value = float64(e.currentFrame)
+			// Update UI on main thread
+			e.window.Canvas().Refresh(e.slider)
+			e.slider.SetValue(float64(e.currentFrame))
 			e.updateCanvas()
 			e.updateFrameLabel()
 		}
@@ -495,8 +639,9 @@ func (e *Editor) playback() {
 			// Move to next frame
 			e.currentFrame++
 
-			// Update UI
-			e.slider.Value = float64(e.currentFrame)
+			// Update UI on main thread
+			e.window.Canvas().Refresh(e.slider)
+			e.slider.SetValue(float64(e.currentFrame))
 			e.updateCanvas()
 			e.updateFrameLabel()
 		}
@@ -507,94 +652,6 @@ func (e *Editor) playback() {
 		e.isPlaying = false
 		e.playBtn.SetIcon(theme.MediaPlayIcon())
 	}
-}
-
-// showZoomEditDialog displays a dialog to edit zoom point properties
-func (e *Editor) showZoomEditDialog(pointIndex int) {
-	if pointIndex < 0 || pointIndex >= len(e.zoomPoints) {
-		return
-	}
-
-	point := e.zoomPoints[pointIndex]
-
-	// Create form elements
-	zoomFactorSlider := widget.NewSlider(1.0, 4.0)
-	zoomFactorSlider.Step = 0.1
-	zoomFactorSlider.Value = point.ZoomFactor
-	zoomFactorLabel := widget.NewLabel(fmt.Sprintf("%.1fx", point.ZoomFactor))
-	zoomFactorSlider.OnChanged = func(value float64) {
-		zoomFactorLabel.SetText(fmt.Sprintf("%.1fx", value))
-	}
-
-	// Create zoom type selection
-	zoomTypeSelect := widget.NewSelect([]string{"Zoom In", "Zoom Out"}, nil)
-	if point.ZoomType == screen.ZoomIn {
-		zoomTypeSelect.SetSelected("Zoom In")
-	} else {
-		zoomTypeSelect.SetSelected("Zoom Out")
-	}
-
-	xPosEntry := widget.NewEntry()
-	xPosEntry.SetText(strconv.Itoa(point.X))
-
-	yPosEntry := widget.NewEntry()
-	yPosEntry.SetText(strconv.Itoa(point.Y))
-
-	// Create form items
-	formItems := []*widget.FormItem{
-		widget.NewFormItem("Zoom Type", zoomTypeSelect),
-		widget.NewFormItem("Zoom Factor", container.NewBorder(nil, nil, nil, zoomFactorLabel, zoomFactorSlider)),
-		widget.NewFormItem("X Position", xPosEntry),
-		widget.NewFormItem("Y Position", yPosEntry),
-	}
-
-	// Create the form
-	form := widget.NewForm(formItems...)
-
-	// Show dialog
-	dialog := dialog.NewCustom("Edit Zoom Point", "Cancel", form, e.window)
-	dialog.SetButtons([]fyne.CanvasObject{
-		widget.NewButton("Cancel", func() {
-			dialog.Hide()
-		}),
-		widget.NewButton("Apply", func() {
-			// Parse values
-			factor := zoomFactorSlider.Value
-
-			zoomType := screen.ZoomIn
-			if zoomTypeSelect.Selected == "Zoom Out" {
-				zoomType = screen.ZoomOut
-			}
-
-			x, err := strconv.Atoi(xPosEntry.Text)
-			if err != nil {
-				x = point.X
-			}
-
-			y, err := strconv.Atoi(yPosEntry.Text)
-			if err != nil {
-				y = point.Y
-			}
-
-			// Update zoom point
-			e.zoomPoints[pointIndex].ZoomFactor = factor
-			e.zoomPoints[pointIndex].ZoomType = zoomType
-			e.zoomPoints[pointIndex].X = x
-			e.zoomPoints[pointIndex].Y = y
-
-			// Update in recorder too
-			e.recorder.ZoomPoints[pointIndex] = e.zoomPoints[pointIndex]
-
-			// Update display
-			e.zoomPointsList.Refresh()
-			e.updateCanvas()
-
-			dialog.Hide()
-		}),
-	})
-
-	dialog.Resize(fyne.NewSize(400, 300))
-	dialog.Show()
 }
 
 // Helper function to sort zoom points by frame number
