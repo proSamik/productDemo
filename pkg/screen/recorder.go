@@ -4,25 +4,53 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"image/draw"
 	"image/png"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
+	"sync"
 	"time"
 
 	"github.com/go-vgo/robotgo"
 	"github.com/kbinani/screenshot"
+	xdraw "golang.org/x/image/draw"
 )
 
-// ZoomPoint represents a point where zoom effect should be applied
+// VideoExportSettings represents settings for video export
+type VideoExportSettings struct {
+	Format string // Format (mp4, mov, avi)
+	Codec  string // Codec (h264, vp9, hevc)
+	Width  int    // Output width
+	Height int    // Output height
+	Fps    int    // Frames per second
+}
+
+// ZoomType represents different types of zoom points
+type ZoomType int
+
+const (
+	ZoomIn ZoomType = iota
+	ZoomOut
+)
+
+// ZoomPoint represents a point in the recording where zoom effect should be applied
 type ZoomPoint struct {
-	// X coordinate
+	// X coordinate of the zoom point
 	X int
-	// Y coordinate
+	// Y coordinate of the zoom point
 	Y int
-	// Frame number
+	// Frame number where the zoom point occurs
 	Frame int
-	// Whether zoom should be applied
+	// Whether this zoom point should be used
 	ShouldZoom bool
+	// Duration of the zoom effect in frames
+	ZoomDuration int
+	// Zoom factor (1.0 = no zoom, 2.0 = 2x zoom)
+	ZoomFactor float64
+	// Type of zoom (in or out)
+	ZoomType ZoomType
 }
 
 // Recorder handles screen recording and mouse tracking
@@ -32,7 +60,7 @@ type Recorder struct {
 	// Capture bounds
 	Bounds image.Rectangle
 	// Channel for sending captured images
-	ImageChan chan *image.RGBA
+	ImageChan chan image.Image
 	// Stop channel to halt recording
 	StopChan chan bool
 	// Whether the recorder is running
@@ -40,7 +68,7 @@ type Recorder struct {
 	// Directory to save recordings
 	SaveDir string
 	// Current recording frames
-	Frames []*image.RGBA
+	Frames []image.Image
 	// Mouse click points that might need zoom
 	ZoomPoints []ZoomPoint
 	// Current frame count
@@ -53,6 +81,37 @@ type Recorder struct {
 	PrevMouseX, PrevMouseY int
 	// Previous mouse button state - true if mouse was down
 	PrevMouseDown bool
+	// Current zoom state
+	CurrentZoom struct {
+		// Is zooming active
+		Active bool
+		// Target X position
+		TargetX int
+		// Target Y position
+		TargetY int
+		// Current zoom factor (1.0 = no zoom)
+		Factor float64
+		// Target zoom factor
+		TargetFactor float64
+		// Frames left in zoom transition
+		FramesLeft int
+		// Total frames in zoom transition
+		TotalFrames int
+		// Zoom in or zoom out
+		ZoomingIn bool
+	}
+	// Last used video export settings
+	LastExportSettings VideoExportSettings
+	// Lock for recording
+	lock sync.RWMutex
+	// Screen dimensions
+	screenWidth, screenHeight int
+	// Frame timestamps
+	frameTimestamps []time.Time
+	// Frame interval
+	frameInterval time.Duration
+	// Start time
+	startTime time.Time
 }
 
 // NewRecorder creates a new screen recorder with the given frame rate
@@ -66,17 +125,29 @@ func NewRecorder(frameRate int) *Recorder {
 	return &Recorder{
 		FrameRate:     frameRate,
 		Bounds:        bounds,
-		ImageChan:     make(chan *image.RGBA),
+		ImageChan:     make(chan image.Image, 10),
 		StopChan:      make(chan bool),
 		IsRunning:     false,
 		SaveDir:       "", // Default empty, will be set by UI
-		Frames:        make([]*image.RGBA, 0),
+		Frames:        make([]image.Image, 0),
 		ZoomPoints:    make([]ZoomPoint, 0),
 		FrameCount:    0,
 		ClickDetected: false,
 		PrevMouseX:    x,
 		PrevMouseY:    y,
 		PrevMouseDown: false,
+		LastExportSettings: VideoExportSettings{
+			Format: "mp4",
+			Codec:  "h264",
+			Width:  1920,
+			Height: 1080,
+			Fps:    30,
+		},
+		screenWidth:     bounds.Dx(),
+		screenHeight:    bounds.Dy(),
+		frameTimestamps: make([]time.Time, 0),
+		frameInterval:   time.Duration(frameRate) * time.Millisecond,
+		startTime:       time.Now(),
 	}
 }
 
@@ -87,167 +158,475 @@ func (r *Recorder) SetSaveDirectory(dir string) {
 
 // Start begins the screen recording process
 func (r *Recorder) Start() {
+	// Acquire lock to prevent concurrent access
+	r.lock.Lock()
+
+	// Check if already running
 	if r.IsRunning {
+		r.lock.Unlock()
 		return
 	}
 
+	// Reset recording state
 	r.IsRunning = true
-	r.Frames = make([]*image.RGBA, 0)
+	r.Frames = make([]image.Image, 0)
 	r.ZoomPoints = make([]ZoomPoint, 0)
 	r.FrameCount = 0
+
+	// Initialize zoom state
+	r.CurrentZoom.Active = false
+	r.CurrentZoom.Factor = 1.0
+	r.CurrentZoom.TargetFactor = 1.0
+
+	// Create a stop channel each time we start
+	r.StopChan = make(chan bool, 1)
+
+	// Release lock before starting goroutines
+	r.lock.Unlock()
 
 	// Start mouse hook to detect clicks
 	go r.detectMouseClicks()
 
-	go func() {
-		ticker := time.NewTicker(time.Duration(r.FrameRate) * time.Millisecond)
-		defer ticker.Stop()
+	// Start capture loop
+	go r.captureLoop()
+}
 
-		for {
-			select {
-			case <-r.StopChan:
-				r.IsRunning = false
+// captureLoop continuously captures the screen
+func (r *Recorder) captureLoop() {
+	ticker := time.NewTicker(time.Duration(r.FrameRate) * time.Millisecond)
+	defer ticker.Stop()
+
+	// Record the start time for accurate timestamps
+	r.lock.Lock()
+	r.startTime = time.Now()
+	r.lock.Unlock()
+
+	for {
+		select {
+		case <-r.StopChan:
+			fmt.Println("Capture loop received stop signal")
+			return
+		case <-ticker.C:
+			// Check if we're still running
+			r.lock.Lock()
+			isRunning := r.IsRunning
+			r.lock.Unlock()
+
+			if !isRunning {
+				fmt.Println("Capture loop detected IsRunning=false")
 				return
-			case <-ticker.C:
-				// Capture screen
-				img, err := screenshot.CaptureRect(r.Bounds)
-				if err != nil {
-					fmt.Printf("Error capturing screen: %v\n", err)
-					continue
+			}
+
+			// Capture screen
+			img, err := screenshot.CaptureRect(r.Bounds)
+			if err != nil {
+				fmt.Printf("Error capturing screen: %v\n", err)
+				continue
+			}
+
+			// Get mouse position
+			mouseX, mouseY := robotgo.GetMousePos()
+
+			// Capture the current timestamp
+			frameTime := time.Now()
+
+			// Store frame and timestamp - need to lock
+			r.lock.Lock()
+			r.Frames = append(r.Frames, img)
+			r.frameTimestamps = append(r.frameTimestamps, frameTime)
+			frameCount := r.FrameCount
+			r.FrameCount++
+			r.lock.Unlock()
+
+			// Check if click detected on this frame
+			r.lock.Lock()
+			clickDetected := r.ClickDetected
+			lastClickX := r.LastClickX
+			lastClickY := r.LastClickY
+			r.lock.Unlock()
+
+			if clickDetected {
+				newZoomPoint := ZoomPoint{
+					X:            lastClickX,
+					Y:            lastClickY,
+					Frame:        frameCount,
+					ShouldZoom:   true,
+					ZoomDuration: 45,  // 1.5 seconds at 30fps
+					ZoomFactor:   2.0, // 2x zoom
+					ZoomType:     ZoomIn,
 				}
 
-				// Get mouse position
-				mouseX, mouseY := robotgo.GetMousePos()
+				r.lock.Lock()
+				r.ZoomPoints = append(r.ZoomPoints, newZoomPoint)
+				r.ClickDetected = false
+				r.lock.Unlock()
 
-				// Store frame
-				frameCopy := image.NewRGBA(img.Bounds())
-				copy(frameCopy.Pix, img.Pix)
-				r.Frames = append(r.Frames, frameCopy)
+				// Start zoom animation
+				r.StartZoomTransition(lastClickX, lastClickY, 2.0, 30)
+			}
 
-				// Check if click detected on this frame
-				if r.ClickDetected {
-					r.ZoomPoints = append(r.ZoomPoints, ZoomPoint{
-						X:          r.LastClickX,
-						Y:          r.LastClickY,
-						Frame:      r.FrameCount,
-						ShouldZoom: true,
-					})
-					r.ClickDetected = false
-				}
+			// Update zoom transition if active
+			r.UpdateZoomTransition()
 
-				// Draw a circle around the mouse position
-				r.drawHighlight(img, mouseX, mouseY)
+			// Draw a circle around the mouse position
+			r.drawHighlight(img, mouseX, mouseY)
 
-				// Draw zoom effect if at a zoom point
-				r.applyZoomEffectIfNeeded(img, mouseX, mouseY)
+			// Apply camera-like zoom effect
+			r.lock.Lock()
+			zoomActive := r.CurrentZoom.Active
+			r.lock.Unlock()
 
-				// Send image to channel
-				r.ImageChan <- img
+			if zoomActive {
+				r.applyCameraZoom(img)
+			}
 
-				// Increment frame counter
-				r.FrameCount++
+			// Send image to channel - use non-blocking send to avoid slowdowns if UI isn't ready
+			select {
+			case r.ImageChan <- img:
+				// Sent successfully
+			default:
+				// Channel full, skip frame
 			}
 		}
-	}()
+	}
+}
+
+// StartZoomTransition begins a smooth zoom transition to the target point
+func (r *Recorder) StartZoomTransition(x, y int, targetZoom float64, frames int) {
+	r.lock.Lock()
+	defer r.lock.Unlock()
+
+	r.CurrentZoom.Active = true
+	r.CurrentZoom.TargetX = x
+	r.CurrentZoom.TargetY = y
+	r.CurrentZoom.TargetFactor = targetZoom
+	r.CurrentZoom.TotalFrames = frames
+	r.CurrentZoom.FramesLeft = frames
+	r.CurrentZoom.ZoomingIn = targetZoom > r.CurrentZoom.Factor
+}
+
+// UpdateZoomTransition updates the current zoom transition state
+func (r *Recorder) UpdateZoomTransition() {
+	r.lock.Lock()
+	defer r.lock.Unlock()
+
+	if !r.CurrentZoom.Active || r.CurrentZoom.FramesLeft <= 0 {
+		return
+	}
+
+	// Check if we should start zooming out
+	for _, zp := range r.ZoomPoints {
+		// If this is a zoom point and we've passed it by the zoom duration,
+		// start zooming out
+		if zp.ShouldZoom && zp.Frame+zp.ZoomDuration == r.FrameCount {
+			// Release lock before calling StartZoomTransition to avoid deadlock
+			r.lock.Unlock()
+			r.StartZoomTransition(zp.X, zp.Y, 1.0, 30) // Zoom back out to normal
+			r.lock.Lock()                              // Reacquire lock
+			return
+		}
+	}
+
+	// Update zoom factor with easing
+	progress := 1.0 - float64(r.CurrentZoom.FramesLeft)/float64(r.CurrentZoom.TotalFrames)
+
+	// Apply ease-in-out effect: accelerate in, decelerate out
+	easedProgress := EaseInOutQuad(progress)
+
+	if r.CurrentZoom.ZoomingIn {
+		// Zoom in
+		startFactor := 1.0
+		r.CurrentZoom.Factor = startFactor + (r.CurrentZoom.TargetFactor-startFactor)*easedProgress
+	} else {
+		// Zoom out
+		startFactor := r.CurrentZoom.TargetFactor + (1.0-r.CurrentZoom.TargetFactor)*(1.0-progress)
+		r.CurrentZoom.Factor = startFactor + (1.0-startFactor)*easedProgress
+	}
+
+	r.CurrentZoom.FramesLeft--
+
+	// If we've reached the end of the transition
+	if r.CurrentZoom.FramesLeft <= 0 {
+		r.CurrentZoom.Factor = r.CurrentZoom.TargetFactor
+
+		// If we've zoomed back to 1.0, turn off zoom
+		if r.CurrentZoom.TargetFactor == 1.0 {
+			r.CurrentZoom.Active = false
+		}
+	}
+}
+
+// EaseInOutQuad provides a smooth easing curve for animations
+func EaseInOutQuad(t float64) float64 {
+	if t < 0.5 {
+		return 2.0 * t * t
+	}
+	return -1.0 + (4.0-2.0*t)*t
 }
 
 // detectMouseClicks monitors mouse clicks by detecting movement and state
 func (r *Recorder) detectMouseClicks() {
-	for r.IsRunning {
-		// Get current mouse position
-		mouseX, mouseY := robotgo.GetMousePos()
+	clickCooldown := time.Duration(500) * time.Millisecond
+	lastClickTime := time.Now().Add(-clickCooldown)
+	ticker := time.NewTicker(16 * time.Millisecond) // ~60Hz sampling rate
+	defer ticker.Stop()
 
-		// Try to detect mouse button state without affecting normal mouse operation
-		// We need to check if left button is pressed without doing the actual press
-		isDown := false
+	for {
+		select {
+		case <-ticker.C:
+			// Check if still running
+			r.lock.Lock()
+			isRunning := r.IsRunning
+			r.lock.Unlock()
 
-		// NOTE: robotgo doesn't have a non-intrusive way to check mouse state
-		// So we use changes in position and timing to infer clicks
-		// Also look for rapid movement followed by a stop, which often indicates a click
+			if !isRunning {
+				fmt.Println("Mouse tracking loop detected IsRunning=false")
+				return
+			}
 
-		// If mouse moved very little from previous position, it might be a click
-		mouseStill := (mouseX == r.PrevMouseX && mouseY == r.PrevMouseY)
+			// Get current mouse position
+			mouseX, mouseY := robotgo.GetMousePos()
 
-		// If mouse was previously in motion but now stopped, it might be a click
-		if (!mouseStill && !r.PrevMouseDown) || (mouseStill && !r.PrevMouseDown) {
-			// This may be a click, set a small probability
-			isDown = true
+			r.lock.Lock()
+			prevX, prevY := r.PrevMouseX, r.PrevMouseY
+			prevDown := r.PrevMouseDown
+			r.lock.Unlock()
+
+			// Use a more passive approach for detecting clicks
+			// Check if mouse has moved significantly from last position
+			mouseMoved := (mouseX != prevX || mouseY != prevY)
+
+			// If no movement for a while (potential click) and we're not in cooldown
+			mouseStill := !mouseMoved && time.Since(lastClickTime) > clickCooldown
+
+			if mouseStill && !prevDown {
+				// Mark this as a potential click
+				r.lock.Lock()
+				r.LastClickX = mouseX
+				r.LastClickY = mouseY
+				r.ClickDetected = true
+				r.PrevMouseDown = true // Mark as "clicked" to prevent multiple triggers
+				r.lock.Unlock()
+
+				lastClickTime = time.Now()
+			} else if mouseMoved {
+				// Reset click state when mouse moves
+				r.lock.Lock()
+				r.PrevMouseDown = false
+				r.lock.Unlock()
+			}
+
+			// Update previous position
+			r.lock.Lock()
+			r.PrevMouseX = mouseX
+			r.PrevMouseY = mouseY
+			r.lock.Unlock()
+
+		case <-r.StopChan:
+			fmt.Println("Mouse tracking loop received stop signal")
+			return
 		}
-
-		// If we think the mouse is down and it wasn't down before, register as a click
-		if isDown && !r.PrevMouseDown {
-			r.LastClickX = mouseX
-			r.LastClickY = mouseY
-			r.ClickDetected = true
-		}
-
-		// Update previous state
-		r.PrevMouseX = mouseX
-		r.PrevMouseY = mouseY
-		r.PrevMouseDown = isDown
-
-		// Sleep to avoid hogging CPU
-		time.Sleep(20 * time.Millisecond)
 	}
 }
 
 // Stop halts the screen recording
 func (r *Recorder) Stop() {
+	// First check if we're already stopped
+	r.lock.Lock()
 	if !r.IsRunning {
+		r.lock.Unlock()
 		return
 	}
 
-	r.StopChan <- true
+	// Mark as not running first, BEFORE sending stop signal
+	r.IsRunning = false
+	r.lock.Unlock()
+
+	// Use non-blocking send with timeout to avoid deadlock
+	select {
+	case r.StopChan <- true:
+		// Signal sent successfully
+	case <-time.After(500 * time.Millisecond):
+		// Timed out - the receiver might have already exited
+		fmt.Println("Stop signal timed out - recording already stopped")
+	}
+
+	// Wait a moment for goroutines to finish
+	time.Sleep(100 * time.Millisecond)
+
+	// Now save frames if we have any
+	r.lock.Lock()
+	frameCount := len(r.Frames)
+	r.lock.Unlock()
+
+	if r.SaveDir != "" && frameCount > 0 {
+		// Save in a background goroutine to avoid blocking UI
+		go r.saveFrames()
+	} else if frameCount == 0 {
+		fmt.Println("No frames to save - skipping save operation")
+	}
 }
 
-// SaveFramesToDisk saves all captured frames as PNG files in the save directory
-func (r *Recorder) SaveFramesToDisk() error {
-	if r.SaveDir == "" {
-		return fmt.Errorf("save directory not set")
+// saveFrames saves the captured frames to disk
+func (r *Recorder) saveFrames() {
+	// Acquire lock to safely access frames
+	r.lock.Lock()
+
+	// Don't save if there are no frames
+	if len(r.Frames) == 0 {
+		fmt.Println("No frames to save")
+		r.lock.Unlock()
+		return
 	}
 
-	// Create directory if it doesn't exist
-	err := os.MkdirAll(r.SaveDir, 0755)
+	// Make copies of frames and zoom points to allow releasing the lock early
+	frames := make([]image.Image, len(r.Frames))
+	copy(frames, r.Frames)
+
+	zoomPoints := make([]ZoomPoint, len(r.ZoomPoints))
+	copy(zoomPoints, r.ZoomPoints)
+
+	// Release lock after copying data
+	r.lock.Unlock()
+
+	// Create timestamp for folder name
+	timestamp := time.Now().Format("2006-01-02_15-04-05")
+
+	// Create folder
+	frameDirPath := filepath.Join(r.SaveDir, "recording_"+timestamp)
+	err := os.MkdirAll(frameDirPath, 0755)
 	if err != nil {
-		return fmt.Errorf("failed to create save directory: %w", err)
+		fmt.Println("Error creating directory:", err)
+		return
 	}
 
-	// Create a timestamp for this recording
-	timestamp := time.Now().Format("20060102_150405")
-	recordingDir := filepath.Join(r.SaveDir, "recording_"+timestamp)
-
-	err = os.MkdirAll(recordingDir, 0755)
-	if err != nil {
-		return fmt.Errorf("failed to create recording directory: %w", err)
-	}
-
-	// Save each frame
-	for i, frame := range r.Frames {
-		framePath := filepath.Join(recordingDir, fmt.Sprintf("frame_%05d.png", i))
-		file, err := os.Create(framePath)
+	// Save frames
+	for i, img := range frames {
+		// Create file
+		filePath := filepath.Join(frameDirPath, fmt.Sprintf("frame_%05d.png", i))
+		file, err := os.Create(filePath)
 		if err != nil {
-			return fmt.Errorf("failed to create frame file: %w", err)
+			fmt.Println("Error creating file:", err)
+			continue
 		}
 
-		err = png.Encode(file, frame)
-		if err != nil {
-			file.Close()
-			return fmt.Errorf("failed to encode frame: %w", err)
-		}
-
+		// Encode as PNG
+		err = png.Encode(file, img)
 		file.Close()
+		if err != nil {
+			fmt.Println("Error encoding image:", err)
+		}
 	}
 
-	// Save zoom points metadata
-	metadataPath := filepath.Join(recordingDir, "zoom_points.txt")
-	metadataFile, err := os.Create(metadataPath)
+	// Save zoom points
+	pointsPath := filepath.Join(frameDirPath, "zoom_points.txt")
+	pointsFile, err := os.Create(pointsPath)
 	if err != nil {
-		return fmt.Errorf("failed to create metadata file: %w", err)
+		fmt.Println("Error creating zoom points file:", err)
+		return
 	}
-	defer metadataFile.Close()
 
-	for _, zp := range r.ZoomPoints {
-		fmt.Fprintf(metadataFile, "%d,%d,%d,%v\n", zp.X, zp.Y, zp.Frame, zp.ShouldZoom)
+	// Write zoom points
+	for _, point := range zoomPoints {
+		frameStr := fmt.Sprintf("%d", point.Frame)
+		clickStr := "0"
+		if point.ShouldZoom {
+			clickStr = "1"
+		}
+		line := fmt.Sprintf("%s,%d,%d,%s,%d,%.2f,%d\n",
+			frameStr, point.X, point.Y, clickStr, point.ZoomDuration, point.ZoomFactor, point.ZoomType)
+		pointsFile.WriteString(line)
+	}
+	pointsFile.Close()
+
+	fmt.Printf("Saved %d frames and %d zoom points to %s\n", len(frames), len(zoomPoints), frameDirPath)
+}
+
+// ExportVideo exports the recorded frames to a video file
+func (r *Recorder) ExportVideo(outputPath string, settings VideoExportSettings) error {
+	// Create a temporary directory for frames
+	tempDir, err := os.MkdirTemp("", "video_export")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tempDir) // Clean up temp directory
+
+	// Save frames to temp directory with proper zoom effects
+	for i, img := range r.Frames {
+		// Apply zoom effect if needed
+		var processedImg image.Image = img
+		for _, zp := range r.ZoomPoints {
+			if zp.Frame == i {
+				// Apply zoom effect
+				processedImg = r.applyCameraZoomToFrame(img, zp.X, zp.Y, zp.ZoomFactor)
+				break
+			}
+		}
+
+		// Create file
+		filePath := filepath.Join(tempDir, fmt.Sprintf("frame_%05d.png", i))
+		file, err := os.Create(filePath)
+		if err != nil {
+			return err
+		}
+
+		// Encode as PNG
+		err = png.Encode(file, processedImg)
+		file.Close()
+		if err != nil {
+			return err
+		}
+	}
+
+	// Check if ffmpeg is installed
+	_, err = exec.LookPath("ffmpeg")
+	if err != nil {
+		return fmt.Errorf("ffmpeg is not installed, please install it to export videos")
+	}
+
+	// Prepare ffmpeg command
+	framePattern := filepath.Join(tempDir, "frame_%05d.png")
+
+	// Set codec based on format and codec selection
+	codecFlag := "-c:v"
+	codecValue := "libx264" // Default
+
+	switch settings.Codec {
+	case "h264":
+		codecValue = "libx264"
+	case "hevc":
+		codecValue = "libx265"
+	case "vp9":
+		codecValue = "libvpx-vp9"
+	}
+
+	// Build command args
+	args := []string{
+		"-framerate", strconv.Itoa(settings.Fps),
+		"-i", framePattern,
+		"-pix_fmt", "yuv420p", // Required for compatibility
+		codecFlag, codecValue,
+		"-r", strconv.Itoa(settings.Fps),
+		"-s", fmt.Sprintf("%dx%d", settings.Width, settings.Height),
+	}
+
+	// Add format-specific options
+	if settings.Codec == "h264" || settings.Codec == "hevc" {
+		args = append(args, "-preset", "medium", "-crf", "23")
+	} else if settings.Codec == "vp9" {
+		args = append(args, "-b:v", "2M")
+	}
+
+	// Add output path
+	args = append(args, "-y", outputPath)
+
+	// Run ffmpeg
+	cmd := exec.Command("ffmpeg", args...)
+
+	// Capture output for error reporting
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("ffmpeg error: %v\nOutput: %s", err, string(output))
 	}
 
 	return nil
@@ -255,7 +634,12 @@ func (r *Recorder) SaveFramesToDisk() error {
 
 // GetZoomPoints returns the current zoom points for editing
 func (r *Recorder) GetZoomPoints() []ZoomPoint {
-	return r.ZoomPoints
+	r.lock.Lock()
+	defer r.lock.Unlock()
+
+	result := make([]ZoomPoint, len(r.ZoomPoints))
+	copy(result, r.ZoomPoints)
+	return result
 }
 
 // UpdateZoomPoint updates whether a zoom point should have zoom effect
@@ -267,11 +651,13 @@ func (r *Recorder) UpdateZoomPoint(index int, shouldZoom bool) {
 
 // GetFrameCount returns the number of frames captured
 func (r *Recorder) GetFrameCount() int {
+	r.lock.Lock()
+	defer r.lock.Unlock()
 	return len(r.Frames)
 }
 
 // GetFrame returns a specific frame
-func (r *Recorder) GetFrame(index int) *image.RGBA {
+func (r *Recorder) GetFrame(index int) image.Image {
 	if index >= 0 && index < len(r.Frames) {
 		return r.Frames[index]
 	}
@@ -279,109 +665,184 @@ func (r *Recorder) GetFrame(index int) *image.RGBA {
 }
 
 // GetZoomEffectFrame applies a zoom effect to the given frame at specified coordinates
-func (r *Recorder) GetZoomEffectFrame(img *image.RGBA, x, y int) {
-	r.drawZoomEffect(img, x, y)
+func (r *Recorder) GetZoomEffectFrame(img image.Image, x, y int) image.Image {
+	return r.applyCameraZoom(img)
 }
 
 // drawHighlight draws a circle around the mouse cursor
-func (r *Recorder) drawHighlight(img *image.RGBA, x, y int) {
+func (r *Recorder) drawHighlight(img image.Image, x, y int) {
+	// Convert to RGBA if needed
+	rgba, ok := img.(*image.RGBA)
+	if !ok {
+		// If it's not an RGBA already, create a new one
+		bounds := img.Bounds()
+		rgba = image.NewRGBA(bounds)
+		for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+			for x := bounds.Min.X; x < bounds.Max.X; x++ {
+				rgba.Set(x, y, img.At(x, y))
+			}
+		}
+	}
+
 	radius := 20
 	red := color.RGBA{255, 0, 0, 255}
 
-	// Draw a simple circle around the mouse position
+	// Draw a circle
 	for i := -radius; i <= radius; i++ {
 		for j := -radius; j <= radius; j++ {
+			// Check if point is in the circle
 			if i*i+j*j <= radius*radius {
 				// Only draw the outline
-				if (i*i+j*j >= (radius-2)*(radius-2)) &&
-					x+i >= 0 && x+i < img.Bounds().Max.X &&
-					y+j >= 0 && y+j < img.Bounds().Max.Y {
-					img.SetRGBA(x+i, y+j, red)
+				if i*i+j*j >= (radius-2)*(radius-2) {
+					// Ensure we're within bounds
+					if x+i >= 0 && x+i < rgba.Bounds().Max.X &&
+						y+j >= 0 && y+j < rgba.Bounds().Max.Y {
+						rgba.SetRGBA(x+i, y+j, red)
+					}
 				}
 			}
 		}
 	}
 }
 
-// applyZoomEffectIfNeeded applies zoom effect if at a zoom point
-func (r *Recorder) applyZoomEffectIfNeeded(img *image.RGBA, x, y int) {
-	// Check if current frame is a zoom point
-	for _, zp := range r.ZoomPoints {
-		if zp.Frame == r.FrameCount && zp.ShouldZoom {
-			// Apply zoom effect
-			r.drawZoomEffect(img, zp.X, zp.Y)
-			return
-		}
+// applyCameraZoom applies a camera-like zoom effect to the image
+func (r *Recorder) applyCameraZoom(img image.Image) image.Image {
+	if !r.CurrentZoom.Active {
+		return img
 	}
 
-	// Also check if current mouse position is at the last click position
-	// This is for real-time preview
-	if r.ClickDetected {
-		r.drawZoomEffect(img, r.LastClickX, r.LastClickY)
-	}
+	return r.applyCameraZoomToFrame(img, r.CurrentZoom.TargetX, r.CurrentZoom.TargetY, r.CurrentZoom.Factor)
 }
 
-// drawZoomEffect draws a magnification effect around the specified position
-func (r *Recorder) drawZoomEffect(img *image.RGBA, x, y int) {
-	// Zoom magnification level
-	magnification := 2.0
+// applyCameraZoomToFrame applies a camera-like zoom effect centered on the given coordinates
+func (r *Recorder) applyCameraZoomToFrame(img image.Image, centerX, centerY int, zoomFactor float64) image.Image {
+	if zoomFactor <= 1.01 {
+		// No significant zoom, skip processing
+		return img
+	}
 
-	// Zoom region size
-	zoomSize := 100
-	zoomRadius := zoomSize / 2
+	bounds := img.Bounds()
+	width, height := bounds.Dx(), bounds.Dy()
 
-	// Create a zoom overlay
-	for i := -zoomRadius; i < zoomRadius; i++ {
-		for j := -zoomRadius; j < zoomRadius; j++ {
-			// Calculate source pixel
-			srcX := x + int(float64(i)/magnification)
-			srcY := y + int(float64(j)/magnification)
+	// Calculate the area to zoom
+	zoomWidth := int(float64(width) / zoomFactor)
+	zoomHeight := int(float64(height) / zoomFactor)
 
-			// Calculate destination pixel
-			destX := x + i + zoomRadius + 20 // Offset to the right
-			destY := y + j
+	// Calculate the top-left corner of the zoom area
+	zoomX := centerX - zoomWidth/2
+	zoomY := centerY - zoomHeight/2
 
-			// Check boundary conditions
-			if srcX >= 0 && srcX < img.Bounds().Max.X &&
-				srcY >= 0 && srcY < img.Bounds().Max.Y &&
-				destX >= 0 && destX < img.Bounds().Max.X &&
-				destY >= 0 && destY < img.Bounds().Max.Y {
-				// Copy pixel from source to destination with magnification
-				c := img.RGBAAt(srcX, srcY)
-				img.SetRGBA(destX, destY, c)
-			}
+	// Ensure zoom area is within bounds
+	if zoomX < 0 {
+		zoomX = 0
+	}
+	if zoomY < 0 {
+		zoomY = 0
+	}
+	if zoomX+zoomWidth > width {
+		zoomX = width - zoomWidth
+	}
+	if zoomY+zoomHeight > height {
+		zoomY = height - zoomHeight
+	}
+
+	// Create a result image with the same dimensions as the original
+	result := image.NewRGBA(bounds)
+
+	// Resample the image (simplified bilinear interpolation)
+	for y := 0; y < height; y++ {
+		for x := 0; x < width; x++ {
+			// Map destination coords to source coords
+			srcX := zoomX + int(float64(x)*float64(zoomWidth)/float64(width))
+			srcY := zoomY + int(float64(y)*float64(zoomHeight)/float64(height))
+
+			// Get color from source
+			c := img.At(srcX, srcY)
+
+			// Set in result
+			result.Set(x, y, c)
 		}
 	}
 
-	// Draw a border around the zoom area
-	borderColor := color.RGBA{0, 255, 255, 255} // Cyan
-	for i := -zoomRadius - 1; i <= zoomRadius+1; i++ {
-		destX1 := x + i + zoomRadius + 20
-		destY1 := y - zoomRadius - 1
-		destY2 := y + zoomRadius + 1
+	return result
+}
 
-		if destX1 >= 0 && destX1 < img.Bounds().Max.X {
-			if destY1 >= 0 && destY1 < img.Bounds().Max.Y {
-				img.SetRGBA(destX1, destY1, borderColor)
-			}
-			if destY2 >= 0 && destY2 < img.Bounds().Max.Y {
-				img.SetRGBA(destX1, destY2, borderColor)
-			}
+// GetLastExportSettings returns the last used export settings
+func (r *Recorder) GetLastExportSettings() VideoExportSettings {
+	return r.LastExportSettings
+}
+
+// SetExportSettings sets the video export settings
+func (r *Recorder) SetExportSettings(settings VideoExportSettings) {
+	r.LastExportSettings = settings
+}
+
+// GetFrameTimestamps returns the timestamps for each frame
+func (r *Recorder) GetFrameTimestamps() []time.Time {
+	r.lock.RLock()
+	defer r.lock.RUnlock()
+
+	timestamps := make([]time.Time, len(r.Frames))
+	for i := range r.Frames {
+		// If we have timestamp information
+		if i < len(r.frameTimestamps) {
+			timestamps[i] = r.frameTimestamps[i]
+		} else {
+			// Fallback: estimate based on start time and frame number
+			frameDelay := time.Duration(r.frameInterval) * time.Millisecond
+			timestamps[i] = r.startTime.Add(frameDelay * time.Duration(i))
 		}
 	}
 
-	for j := -zoomRadius - 1; j <= zoomRadius+1; j++ {
-		destX1 := x - zoomRadius - 1 + zoomRadius + 20
-		destX2 := x + zoomRadius + 1 + zoomRadius + 20
-		destY := y + j
+	return timestamps
+}
 
-		if destY >= 0 && destY < img.Bounds().Max.Y {
-			if destX1 >= 0 && destX1 < img.Bounds().Max.X {
-				img.SetRGBA(destX1, destY, borderColor)
-			}
-			if destX2 >= 0 && destX2 < img.Bounds().Max.X {
-				img.SetRGBA(destX2, destY, borderColor)
-			}
-		}
+// ApplyStaticZoom applies a static zoom effect to an image
+func (r *Recorder) ApplyStaticZoom(img image.Image, centerX, centerY int, zoomFactor float64) image.Image {
+	// If no zoom needed or invalid parameters, return original image
+	if zoomFactor <= 1.01 || img == nil {
+		return img
 	}
+
+	// Get image bounds
+	bounds := img.Bounds()
+	width := bounds.Dx()
+	height := bounds.Dy()
+
+	// Calculate the size of the area to zoom in on
+	zoomWidth := int(float64(width) / zoomFactor)
+	zoomHeight := int(float64(height) / zoomFactor)
+
+	// Calculate the top-left corner of the zoom area
+	startX := centerX - zoomWidth/2
+	startY := centerY - zoomHeight/2
+
+	// Ensure we don't go out of bounds
+	if startX < 0 {
+		startX = 0
+	}
+	if startY < 0 {
+		startY = 0
+	}
+	if startX+zoomWidth > width {
+		startX = width - zoomWidth
+	}
+	if startY+zoomHeight > height {
+		startY = height - zoomHeight
+	}
+
+	// Create a new RGBA image to hold the zoomed result
+	result := image.NewRGBA(image.Rect(0, 0, width, height))
+
+	// Create a draw operation to scale the selected area to the full size
+	xdraw.ApproxBiLinear.Scale(
+		result,
+		result.Bounds(),
+		img,
+		image.Rect(startX, startY, startX+zoomWidth, startY+zoomHeight),
+		draw.Over,
+		nil,
+	)
+
+	return result
 }

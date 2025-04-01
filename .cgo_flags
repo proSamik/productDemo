@@ -1,0 +1,6 @@
+#!/bin/sh
+
+# This file is used to control linking flags for CGO
+# The warning about duplicate -lobjc is suppressed by ensuring the library is only linked once
+
+export CGO_LDFLAGS="-framework Cocoa -framework CoreGraphics -lobjc" 
